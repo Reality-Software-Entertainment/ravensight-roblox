@@ -19,7 +19,7 @@
 --     glued right after an [email] becomes [email] too)
 --  4. C:\Users\<name>, C:\Documents and Settings\<name>, /Users/<name>
 --     and /home/<name> become ~ (a name may hold spaces, or be empty)
---  5. IPv4, full IPv6 and compressed IPv6 with a digit become [ip]
+--  5. IPv4 and full IPv6 become [ip]; compressed IPv6 only with a digit
 --  6. a run of 32 or more of [A-Za-z0-9+/=_-] becomes [token] unless it is
 --     a name in a call or member place, or a path with evidence, then a
 --     compressed IPv6 that ends in an IPv4 address (::ffff:1.2.3.4) is [ip]

@@ -7,6 +7,7 @@ before they are queued. No API change for games.
 
 ### Fixed
 
+- An email address glued to the end of one already scrubbed (`a@b.com_c@d.com`) becomes `[email]` too.
 - A run of 32 or more letters, digits and `+ / = _ -` is now `[token]` with or without a digit, unless it is a name or a path. A word part is lowercase, CamelCase or an acronym of up to 6 capitals or digits, always under 32 characters, with digits only as one run of at most 4 at its end (`slot2`, `Level2`, `2026`), and an all-caps part with a digit is at most 3 characters (`UE5`, `X86`). A name has no digit and no `/`, is made of words, and is followed by `(` or ` (`, or comes right after `.` or `::`. A path has every piece under 32 characters and made of words, and starts with `/` or is followed by a real file extension. The cost: a long name with no call or member context, a request message's path and a relative folder with no extension become `[token]`. Scrubbing wins on doubt.
 - A URL loses its userinfo up to the last `@` before the path, a home folder name may be empty (`C:\Users\/...` becomes `~/...`), and a Windows home folder is found after any character (`1C:\Users\ann` becomes `1~`), as on the server.
 - A web address loses its query and fragment even when it is joined to the word before it (`1.https://`, `-https://`, `9https://`, `x_https://`, a letter outside ASCII before it), and a web address inside another web address's path loses its `user:password@` too. These run as two last passes, after every other rule, so they only ever remove more.

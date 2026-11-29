@@ -1,22 +1,35 @@
 -- ravensight/scrub.lua: the device scrub of error text.
 --
--- The rules of the errors contract ("Scrub"), applied to an automatic
--- capture's message, stack and trail before it is queued. The server runs
--- the same rules again; this copy only makes sure nothing private leaves
--- the device. The binding cases are spec/scrub-vectors.json, copied from
--- the server repository.
+-- The rules of the errors contract ("Scrub", contract version 8), applied to
+-- an automatic capture's message, stack and trail before it is queued. The
+-- server runs the same rules again; this copy only makes sure nothing
+-- private leaves the device. The binding cases are spec/scrub-vectors.json,
+-- copied from the server repository, timing cases included.
 --
 -- Lua patterns cannot express the server's expressions, so each rule is a
 -- small scanner over bytes that finds exactly what the server's expression
--- finds, in the same order:
+-- finds, in the same order. Every scanner starts only where its run starts
+-- (the previous byte cannot continue it) or reads a bounded number of
+-- bytes, so the scrub is linear in the text:
 --
---  1. a URL loses its query, fragment and any user:password@
+--  1. a URL loses its query, fragment and any user:password@ (up to the
+--     last @), with version 7's scheme rule
 --  2. Bearer tokens, JWT-shaped strings and gt_ keys become [token]
 --  3. an email address becomes [email]
---  4. C:\Users\<name>, /Users/<name> and /home/<name> become ~
---  5. IPv4, full IPv6 and compressed IPv6 with a digit become [ip]
---  6. a run of 32 or more of [A-Za-z0-9+/=_-] with a digit becomes [token],
---     unless it is a path of path words
+--  4. C:\Users\<name>, C:\Documents and Settings\<name>, /Users/<name>
+--     and /home/<name> become ~ (a name may hold spaces, or be empty)
+--  5. IPv4, full IPv6 and compressed IPv6 with a digit become [ip], then a
+--     compressed IPv6 that ends in an IPv4 address (::ffff:1.2.3.4)
+--  6. a run of 32 or more of [A-Za-z0-9+/=_-] becomes [token] unless it is
+--     a name in a call or member place, or a path with evidence
+--  7. last, two more URL passes: the userinfo after every ://, then the
+--     query and fragment after every ://, where the scheme is the whole
+--     word before :// (ASCII letters, digits, _ + . - and every character
+--     outside ASCII), possibly empty, so they only remove more
+--
+-- Every boundary but the last URL passes' is ASCII: a character outside
+-- ASCII is not a word character there, as on the server. White space is the
+-- server's \s set, decoded from UTF-8.
 --
 -- Pure Lua 5.1, no engine calls. MIT licensed, part of ravensight-roblox.
 
@@ -29,12 +42,30 @@ local function isUpper(b) return b ~= nil and b >= 65 and b <= 90 end
 local function isLower(b) return b ~= nil and b >= 97 and b <= 122 end
 local function isAlpha(b) return isUpper(b) or isLower(b) end
 local function isAlnum(b) return isAlpha(b) or isDigit(b) end
---- A regular expression word character: [A-Za-z0-9_].
+--- An ASCII regular expression word character: [A-Za-z0-9_].
 local function isWord(b) return isAlnum(b) or b == 95 end
 local function isHex(b) return isDigit(b) or (b ~= nil and ((b >= 97 and b <= 102) or (b >= 65 and b <= 70))) end
---- \s for ASCII: space, tab, newline, vertical tab, form feed, return.
-local function isSpace(b) return b == 32 or (b ~= nil and b >= 9 and b <= 13) end
 local function lower(b) if isUpper(b) then return b + 32 end return b end
+
+--- The byte length of the white space character at i, as the server's \s
+--- reads it (ASCII spaces and the Unicode space separators), or 0.
+local function spaceAt(s, i)
+  local b = byte(s, i)
+  if b == nil then return 0 end
+  if b == 32 or (b >= 9 and b <= 13) then return 1 end
+  if b < 0xC2 then return 0 end
+  local b2, b3 = byte(s, i + 1, i + 2)
+  if b == 0xC2 then return b2 == 0xA0 and 2 or 0 end
+  if b == 0xE1 then return (b2 == 0x9A and b3 == 0x80) and 3 or 0 end
+  if b == 0xE2 then
+    if b2 == 0x80 and b3 ~= nil and ((b3 >= 0x80 and b3 <= 0x8A) or b3 == 0xA8 or b3 == 0xA9 or b3 == 0xAF) then return 3 end
+    if b2 == 0x81 and b3 == 0x9F then return 3 end
+    return 0
+  end
+  if b == 0xE3 then return (b2 == 0x80 and b3 == 0x80) and 3 or 0 end
+  if b == 0xEF then return (b2 == 0xBB and b3 == 0xBF) and 3 or 0 end
+  return 0
+end
 
 --- A word boundary before position i (i is a word character).
 local function boundaryBefore(s, i) return not isWord(byte(s, i - 1)) end
@@ -59,42 +90,89 @@ local function replaceAll(s, matcher)
   return table.concat(out)
 end
 
--- 1. URL: (?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)(?:[^\s/?#@'"<>]*@)?([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?
+-- 1. URL, version 7's rule unchanged:
+-- (?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)(?:[^\s/?#'"<>]*@)?([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?   (case-insensitive)
 local function isSchemeChar(b) return isAlnum(b) or b == 43 or b == 46 or b == 45 end
 local function isQuoteOrAngle(b) return b == 39 or b == 34 or b == 60 or b == 62 end
+
+--- The end of [^\s?#'"<>]* from i (the kept host and path), and the end of
+--- the optional [?#][^\s'"<>]* after it (the dropped query and fragment).
+local function hostPathAndQuery(s, h)
+  while spaceAt(s, h) == 0 do
+    local b = byte(s, h)
+    if b == nil or b == 63 or b == 35 or isQuoteOrAngle(b) then break end
+    h = h + 1
+  end
+  local e = h
+  local b = byte(s, e)
+  if b == 63 or b == 35 then
+    e = e + 1
+    while spaceAt(s, e) == 0 do
+      b = byte(s, e)
+      if b == nil or isQuoteOrAngle(b) then break end
+      e = e + 1
+    end
+  end
+  return h, e
+end
+
+--- The position after the last @ of [^\s/?#'"<>]*@ from u, or nil.
+local function userinfoEnd(s, u)
+  local lastAt
+  while spaceAt(s, u) == 0 do
+    local b = byte(s, u)
+    if b == nil or b == 47 or b == 63 or b == 35 or isQuoteOrAngle(b) then break end
+    if b == 64 then lastAt = u end
+    u = u + 1
+  end
+  return lastAt and lastAt + 1 or nil
+end
+
 local function urlMatch(s, i)
   if not isAlpha(byte(s, i)) or isSchemeChar(byte(s, i - 1)) then return nil end
   local j = i
   while isSchemeChar(byte(s, j)) do j = j + 1 end
   if sub(s, j, j + 2) ~= '://' then return nil end
   local scheme = sub(s, i, j + 2)
-  local k = j + 3
-  -- Optional user:password@ before the host.
-  local u = k
-  while true do
-    local b = byte(s, u)
-    if b == nil or isSpace(b) or b == 47 or b == 63 or b == 35 or b == 64 or isQuoteOrAngle(b) then break end
-    u = u + 1
-  end
-  if byte(s, u) == 64 then k = u + 1 end
-  local h = k
-  while true do
-    local b = byte(s, h)
-    if b == nil or isSpace(b) or b == 63 or b == 35 or isQuoteOrAngle(b) then break end
-    h = h + 1
-  end
-  local rest = sub(s, k, h - 1)
-  local e = h
-  local b = byte(s, e)
-  if b == 63 or b == 35 then
-    e = e + 1
-    while true do
-      b = byte(s, e)
-      if b == nil or isSpace(b) or isQuoteOrAngle(b) then break end
-      e = e + 1
-    end
-  end
-  return e, scheme .. rest
+  local k = userinfoEnd(s, j + 3) or j + 3
+  local h, e = hostPathAndQuery(s, k)
+  return e, scheme .. sub(s, k, h - 1)
+end
+
+-- 7. The last URL passes (contract version 8), after the long runs, so they
+-- only ever remove more than version 7 did. The scheme word is the whole run
+-- of word characters before ://, from a word boundary, and may be empty;
+-- word characters here are ASCII letters and digits, _ + . - and every byte
+-- of a character outside ASCII.
+--   (?<![A-Za-z0-9_+.\-\u0080-\uFFFF])([A-Za-z0-9_+.\-\u0080-\uFFFF]*:\/\/)[^\s/?#'"<>]*@
+--   (?<![A-Za-z0-9_+.\-\u0080-\uFFFF])([A-Za-z0-9_+.\-\u0080-\uFFFF]*:\/\/)([^\s?#'"<>]*)(?:[?#][^\s'"<>]*)?
+local function isUrlWord(b) return b ~= nil and (isWord(b) or b == 43 or b == 46 or b == 45 or b >= 0x80) end
+
+--- The position after `word://` when a scheme word starts at i, or nil.
+local function schemeWordEnd(s, i)
+  if isUrlWord(byte(s, i - 1)) then return nil end
+  local j = i
+  while isUrlWord(byte(s, j)) do j = j + 1 end
+  if sub(s, j, j + 2) ~= '://' then return nil end
+  return j + 3
+end
+
+--- Userinfo after every ://; the path is not consumed, so a URL nested in
+--- another URL's path loses its userinfo too.
+local function lastUserinfoMatch(s, i)
+  local k = schemeWordEnd(s, i)
+  if not k then return nil end
+  local e = userinfoEnd(s, k)
+  if not e then return nil end
+  return e, sub(s, i, k - 1)
+end
+
+--- Query and fragment after every ://.
+local function lastQueryMatch(s, i)
+  local k = schemeWordEnd(s, i)
+  if not k then return nil end
+  local h, e = hostPathAndQuery(s, k)
+  return e, sub(s, i, h - 1)
 end
 
 -- 2. \bBearer\s+[A-Za-z0-9\-._~+/]+=*   (case-insensitive)
@@ -104,8 +182,8 @@ local function bearerMatch(s, i)
   if lower(byte(s, i)) ~= 98 or not boundaryBefore(s, i) then return nil end
   for k = 1, 6 do if lower(byte(s, i + k - 1)) ~= BEARER[k] then return nil end end
   local j = i + 6
-  if not isSpace(byte(s, j)) then return nil end
-  while isSpace(byte(s, j)) do j = j + 1 end
+  if spaceAt(s, j) == 0 then return nil end
+  while spaceAt(s, j) > 0 do j = j + spaceAt(s, j) end
   if not isBearerChar(byte(s, j)) then return nil end
   while isBearerChar(byte(s, j)) do j = j + 1 end
   while byte(s, j) == 61 do j = j + 1 end
@@ -158,49 +236,45 @@ local function emailMatch(s, i)
   return nil
 end
 
--- 4. \b[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^/\\'"<>:\r\n]+
---    (case-insensitive). The name runs to the next slash, quote, <, >, :
---    or line end, spaces included: a user name can contain spaces.
+-- 4. [A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^/\\'"<>:\r\n]*   (case-insensitive)
+--    \/(?:Users|home)\/[^/\\'"<>:\r\n]*
+-- A home folder name may hold spaces, and may be empty; it stops at a
+-- separator, a quote, `<`, `>`, `:` or a line break. No word boundary
+-- before the drive letter: 1C:\Users\ann is a home too.
 local function isSlash(b) return b == 47 or b == 92 end
 local function homeNameEnd(s, j)
-  local start = j
   while true do
     local b = byte(s, j)
     if b == nil or isSlash(b) or b == 39 or b == 34 or b == 60 or b == 62 or b == 58 or b == 13 or b == 10 then break end
     j = j + 1
   end
-  if j == start then return nil end
   return j
 end
-local function ciWord(s, i, word)
-  for k = 1, #word do
-    if lower(byte(s, i + k - 1)) ~= byte(word, k) then return false end
+local function hasIgnoreCase(s, i, text)
+  for k = 1, #text do
+    if lower(byte(s, i + k - 1)) ~= lower(byte(text, k)) then return false end
   end
   return true
 end
 local function homeWindowsMatch(s, i)
-  if not isAlpha(byte(s, i)) or not boundaryBefore(s, i) then return nil end
+  if not isAlpha(byte(s, i)) then return nil end
   if byte(s, i + 1) ~= 58 or not isSlash(byte(s, i + 2)) then return nil end
-  local j
-  if ciWord(s, i + 3, 'users') then j = i + 8
-  elseif ciWord(s, i + 3, 'documents and settings') then j = i + 25
-  else return nil end
-  if not isSlash(byte(s, j)) then return nil end
-  local e = homeNameEnd(s, j + 1)
-  if not e then return nil end
-  return e, '~'
+  for _, folder in ipairs({ 'users', 'documents and settings' }) do
+    local after = i + 3 + #folder
+    if hasIgnoreCase(s, i + 3, folder) and isSlash(byte(s, after)) then
+      return homeNameEnd(s, after + 1), '~'
+    end
+  end
+  return nil
 end
 
--- \/(?:Users|home)\/[^/\\'"<>:\r\n]+
 local function homeUnixMatch(s, i)
   if byte(s, i) ~= 47 then return nil end
   local j
   if sub(s, i + 1, i + 6) == 'Users/' then j = i + 7
   elseif sub(s, i + 1, i + 5) == 'home/' then j = i + 6
   else return nil end
-  local e = homeNameEnd(s, j)
-  if not e then return nil end
-  return e, '~'
+  return homeNameEnd(s, j), '~'
 end
 
 -- 5. \b(?:\d{1,3}\.){3}\d{1,3}\b
@@ -240,6 +314,7 @@ end
 
 --- The ends (exclusive) of [0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6} from i, in
 --- the order a backtracking engine tries them: longest first at each step.
+--- At most 7 groups of 4 lengths, so the work per position is bounded.
 local function hexChainEnds(s, i, groupsLeft, out)
   for length = 4, 1, -1 do
     local ok = true
@@ -258,6 +333,7 @@ local function hexChainEnds(s, i, groupsLeft, out)
 end
 
 -- (?:\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}\b)?
+-- Replaced only when the match has a digit.
 local function ipv6ShortAfter(s, c)
   -- c is the position of '::'; the optional suffix ends at a boundary.
   for _, e in ipairs(hexChainEnds(s, c + 2, 6, {})) do
@@ -279,58 +355,119 @@ local function ipv6ShortMatch(s, i)
   return e, text
 end
 
--- 6. (?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}
+-- 5a. IPv4-mapped IPv6 (contract version 8), after the other IPv6 rules:
+-- (?<![0-9A-Fa-f:])[0-9A-Fa-f:]*:\[ip\], replaced by [ip] when it holds ::.
+local function isHexOrColon(b) return isHex(b) or b == 58 end
+local function ipv6MappedMatch(s, i)
+  if not isHexOrColon(byte(s, i)) or isHexOrColon(byte(s, i - 1)) then return nil end
+  local j = i
+  while isHexOrColon(byte(s, j)) do j = j + 1 end
+  if byte(s, j - 1) ~= 58 or sub(s, j, j + 3) ~= '[ip]' then return nil end
+  local text = sub(s, i, j + 3)
+  if text:find('::', 1, true) then return j + 4, '[ip]' end
+  return j + 4, text
+end
+
+-- 6. (?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}, kept only when it is a
+-- name or a path (contract version 7, unchanged in 8). Scrubbing wins on
+-- doubt: these keep rules only ever narrow.
 local function isRunChar(b) return isAlnum(b) or b == 43 or b == 47 or b == 61 or b == 95 or b == 45 end
 
---- One part of a path word: lowercase [a-z0-9]+, CamelCase
---- [A-Z][a-z0-9]*([A-Z][a-z0-9]+)*, or an acronym [A-Z0-9]{1,6}.
-function Scrub.isPathPart(part)
-  local n = #part
-  if n == 0 then return false end
-  local allLower, allAcronym = true, n <= 6
-  for k = 1, n do
-    local b = byte(part, k)
-    if not (isLower(b) or isDigit(b)) then allLower = false end
-    if not (isUpper(b) or isDigit(b)) then allAcronym = false end
-  end
-  if allLower or allAcronym then return true end
-  if not isUpper(byte(part, 1)) then return false end
-  local k = 2
-  while k <= n and (isLower(byte(part, k)) or isDigit(byte(part, k))) do k = k + 1 end
-  while k <= n do
-    if not isUpper(byte(part, k)) then return false end
-    k = k + 1
-    if not (isLower(byte(part, k)) or isDigit(byte(part, k))) then return false end
-    while k <= n and (isLower(byte(part, k)) or isDigit(byte(part, k))) do k = k + 1 end
+--- CamelCase: a capital then lowercase or digits, and every later capital
+--- followed by at least one lowercase letter or digit.
+local function camelWord(p)
+  local first = p:match('^%u[%l%d]*')
+  if not first then return false end
+  local i = #first + 1
+  while i <= #p do
+    local chunk = p:match('^%u[%l%d]+', i)
+    if not chunk then return false end
+    i = i + #chunk
   end
   return true
 end
 
-local function split(text, isSeparator)
-  local parts, start = {}, 1
-  for k = 1, #text do
-    if isSeparator(byte(text, k)) then
-      parts[#parts + 1] = sub(text, start, k - 1)
-      start = k + 1
-    end
-  end
-  parts[#parts + 1] = sub(text, start)
-  return parts
+--- A word part: lowercase, CamelCase or an acronym of 1 to 6 capitals or
+--- digits, always under 32 characters. Its digits are one run of at most 4
+--- at its end (slot2, Level2, 2026), and an acronym with both a capital and
+--- a digit is at most 3 characters (UE5, X86), so abc123def456 and AB12 are
+--- not.
+function Scrub.isWordPart(p)
+  if #p == 0 or #p >= 32 then return false end
+  local acronym = #p <= 6 and p:match('^[%u%d]+$') ~= nil
+  if not (p:match('^[%l%d]+$') or camelWord(p) or acronym) then return false end
+  local digits = p:match('^%D*(%d*)$')
+  if digits == nil or #digits > 4 then return false end
+  if acronym and p:find('%u') and p:find('%d') and #p > 3 then return false end
+  return true
 end
 
-function Scrub.isPathWord(piece)
-  if piece == '' then return true end
-  if #piece >= 32 then return false end
-  for _, part in ipairs(split(piece, function(b) return b == 95 or b == 45 end)) do
-    if not Scrub.isPathPart(part) then return false end
+--- Made of words: split on _ or -, every part is empty or a word part.
+local function isWords(p)
+  for part in (p .. '_'):gmatch('([^_%-]*)[_%-]') do
+    if part ~= '' and not Scrub.isWordPart(part) then return false end
   end
   return true
 end
 
-function Scrub.isPath(run)
+--- A path piece: every _ or - part is a word part and none is empty (no
+--- doubled, leading or trailing separator).
+local function isPathWords(p)
+  for part in (p .. '_'):gmatch('([^_%-]*)[_%-]') do
+    if part == '' or not Scrub.isWordPart(part) then return false end
+  end
+  return true
+end
+
+--- True when the UTF-8 code point at byte i of s is a combining mark in
+--- U+0300-036F, U+1AB0-1AFF, U+1DC0-1DFF, U+20D0-20FF or U+FE20-FE2F.
+local function isCombiningMark(s, i)
+  local b1, b2, b3 = byte(s, i, i + 2)
+  if not b1 then return false end
+  local cp
+  if b1 >= 0xC0 and b1 < 0xE0 and b2 then
+    cp = (b1 - 0xC0) * 64 + (b2 - 0x80)
+  elseif b1 >= 0xE0 and b1 < 0xF0 and b2 and b3 then
+    cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+  else
+    return false
+  end
+  return (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x1AB0 and cp <= 0x1AFF) or
+    (cp >= 0x1DC0 and cp <= 0x1DFF) or (cp >= 0x20D0 and cp <= 0x20FF) or (cp >= 0xFE20 and cp <= 0xFE2F)
+end
+
+--- A call: a ( at s[i] with no combining mark right after it.
+local function callAt(s, i)
+  return byte(s, i) == 40 and not isCombiningMark(s, i + 1)
+end
+
+--- A real extension at s[i]: a dot, 1 to 6 letters or digits, then the end
+--- or a character that cannot continue a run.
+local function isExtension(s, i)
+  if byte(s, i) ~= 46 then return false end
+  local j = i + 1
+  while j - i <= 7 and isAlnum(byte(s, j)) do j = j + 1 end
+  local n = j - i - 1
+  return n >= 1 and n <= 6 and not isRunChar(byte(s, j))
+end
+
+--- A name: no digit, no /, made of words, and where code names sit:
+--- followed by ( or " (", or right after . or ::. Quotes are not enough.
+local function isName(run, s, i, j)
+  if run:find('[%d/]') then return false end
+  local code = callAt(s, j) or (byte(s, j) == 32 and callAt(s, j + 1)) or
+    byte(s, i - 1) == 46 or (i >= 3 and sub(s, i - 2, i - 1) == '::')
+  return code and isWords(run)
+end
+
+--- A path: a /, every piece empty or under 32 and made of words, and
+--- evidence: it starts with / (absolute, res://, user://, C:/) or a real
+--- extension follows it.
+local function isPath(run, s, j)
   if not run:find('/', 1, true) then return false end
-  for _, piece in ipairs(split(run, function(b) return b == 47 end)) do
-    if not Scrub.isPathWord(piece) then return false end
+  if byte(run, 1) ~= 47 and not isExtension(s, j) then return false end
+  for piece in (run .. '/'):gmatch('([^/]*)/') do
+    if piece ~= '' and (#piece >= 32 or not isPathWords(piece)) then return false end
   end
   return true
 end
@@ -339,15 +476,15 @@ local function longRunMatch(s, i)
   if not isRunChar(byte(s, i)) or isRunChar(byte(s, i - 1)) then return nil end
   local j = i
   while isRunChar(byte(s, j)) do j = j + 1 end
-  if j - i < 32 then return nil end
   local run = sub(s, i, j - 1)
-  if run:find('%d') and not Scrub.isPath(run) then return j, '[token]' end
-  return j, run
+  if j - i < 32 or isName(run, s, i, j) or isPath(run, s, j) then return j, run end
+  return j, '[token]'
 end
 
 local RULES = {
   urlMatch, bearerMatch, jwtMatch, gtKeyMatch, emailMatch, homeWindowsMatch,
-  homeUnixMatch, ipv4Match, ipv6FullMatch, ipv6ShortMatch, longRunMatch,
+  homeUnixMatch, ipv4Match, ipv6FullMatch, ipv6ShortMatch, ipv6MappedMatch,
+  longRunMatch, lastUserinfoMatch, lastQueryMatch,
 }
 
 --- The scrubbed text. Anything that is not a non-empty string comes back

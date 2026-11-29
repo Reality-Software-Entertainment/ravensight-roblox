@@ -15,8 +15,8 @@
 --  1. a URL loses its query, fragment and any user:password@ (up to the
 --     last @), with version 7's scheme rule
 --  2. Bearer tokens, JWT-shaped strings and gt_ keys become [token]
---  3. an email address becomes [email], and so does each address glued
---     right after it
+--  3. an email address becomes [email] (after the long runs, each address
+--     glued right after an [email] becomes [email] too)
 --  4. C:\Users\<name>, C:\Documents and Settings\<name>, /Users/<name>
 --     and /home/<name> become ~ (a name may hold spaces, or be empty)
 --  5. IPv4, full IPv6 and compressed IPv6 with a digit become [ip]
@@ -270,22 +270,11 @@ local function emailAt(s, i)
   return nil
 end
 
---- A match starts where a run of local-part characters starts. After it,
---- another address may start right where it ended, glued on
---- (a@b.com_c@d.com, a@b.com+c@d.com): each becomes its own [email]
---- (contract version 8).
 local function emailMatch(s, i)
   if not isLocalChar(byte(s, i)) or isLocalChar(byte(s, i - 1)) then return nil end
   local e = emailAt(s, i)
   if not e then return nil end
-  local out = { '[email]' }
-  while true do
-    local nextEnd = emailAt(s, e)
-    if not nextEnd then break end
-    out[#out + 1] = '[email]'
-    e = nextEnd
-  end
-  return e, table.concat(out)
+  return e, '[email]'
 end
 
 -- 4. [A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/][^/\\'"<>:\r\n]*   (case-insensitive)
@@ -533,10 +522,27 @@ local function longRunMatch(s, i)
   return j, '[token]'
 end
 
+-- 6b. Glued emails (contract version 8), after the long runs: an address
+-- that starts right where an [email] ends (a@b.com_c@d.com) becomes [email]
+-- too, as many times in a row as one is found. It starts only at an
+-- [email], so it is linear.
+local function gluedEmailMatch(s, i)
+  if sub(s, i, i + 6) ~= '[email]' then return nil end
+  local e = i + 7
+  local out = { '[email]' }
+  while true do
+    local nextEnd = emailAt(s, e)
+    if not nextEnd then break end
+    out[#out + 1] = '[email]'
+    e = nextEnd
+  end
+  return e, table.concat(out)
+end
+
 local RULES = {
   urlMatch, bearerMatch, jwtMatch, gtKeyMatch, emailMatch, homeWindowsMatch,
   homeUnixMatch, ipv4Match, ipv6FullMatch, ipv6ShortMatch, longRunMatch,
-  ipv6MappedMatch, lastUserinfoMatch, lastQueryMatch,
+  gluedEmailMatch, ipv6MappedMatch, lastUserinfoMatch, lastQueryMatch,
 }
 
 --- The scrubbed text. Anything that is not a non-empty string comes back

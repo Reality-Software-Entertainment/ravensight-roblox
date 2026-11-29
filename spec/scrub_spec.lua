@@ -19,8 +19,8 @@ end
 local tests = {}
 tests[#tests + 1] = { 'the vectors are scrub contract version 8, the full set', function()
   assert(vectors.version == 8, 'built to scrub contract version 8, file is ' .. tostring(vectors.version))
-  assert(#vectors.cases == 128, 'the version 8 set has 128 cases, file has ' .. #vectors.cases)
-  assert(#vectors.timing.cases == 50, 'the version 8 set has 50 timing cases, file has ' .. #vectors.timing.cases)
+  assert(#vectors.cases == 132, 'the version 8 set has 132 cases, file has ' .. #vectors.cases)
+  assert(#vectors.timing.cases == 51, 'the version 8 set has 51 timing cases, file has ' .. #vectors.timing.cases)
 end }
 for _, case in ipairs(vectors.cases) do
   tests[#tests + 1] = { 'scrub vector: ' .. case.name, function()

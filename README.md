@@ -8,7 +8,7 @@ Preview: not yet verified inside Roblox; tested with the specs under LuaJIT
 and Lua 5.4 with Luau's `bit32` semantics against fake engine services, and
 every module compiles as Luau in CI.
 
-Version 0.2.0. See [docs/FEASIBILITY.md](docs/FEASIBILITY.md) for how a
+Version 0.2.1. See [docs/FEASIBILITY.md](docs/FEASIBILITY.md) for how a
 server-side SDK differs from the client SDKs.
 
 ## How it works
@@ -137,8 +137,8 @@ Automatic capture is off by default on Roblox. With `captureErrors = true`
 the SDK listens to `ScriptContext.Error` on the server and sends server
 script errors under one server device for the game, because a server error
 belongs to no one player. They are scrubbed on the server before queueing
-(emails, tokens, keys, addresses, home folders, URL queries) and capped at
-30 a session, 3 for one error, 6 a minute. Errors on players' screens are
+(emails, tokens, keys, long random strings, addresses, home folders, URL
+queries) and capped at 30 a session, 3 for one error, 6 a minute. Errors on players' screens are
 not captured. There is no log trail.
 
 ## Attribution

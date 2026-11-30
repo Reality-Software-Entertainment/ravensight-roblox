@@ -29,7 +29,7 @@ your own RemoteEvent, as any server logic would.
 
 The source is the public repository
 [ravensight-roblox](https://github.com/Reality-Software-Entertainment/ravensight-roblox);
-use its `v0.2.0` tag. Nothing is published to any package registry or to
+use its `v0.2.1` tag. Nothing is published to any package registry or to
 the Creator Store. Clone or download the repository at that tag, then
 either sync `default.project.json` into `ServerScriptService` with Rojo,
 as a ModuleScript named `Ravensight`, or copy the `ravensight` folder into
